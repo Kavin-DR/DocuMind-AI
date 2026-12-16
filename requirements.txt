@@ -8,3 +8,4 @@ sentence-transformers
 pypdf
 python-dotenv
 rank-bm25
+google-genai
