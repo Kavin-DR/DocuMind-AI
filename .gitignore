@@ -1,4 +1,19 @@
+# Secrets and local configuration
 .env
+.streamlit/secrets.toml
+
+# Python
 venv/
-vector_db/
+.venv/
 __pycache__/
+*.py[cod]
+
+# Local databases and caches
+vector_db/
+.chroma/
+.cache/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
