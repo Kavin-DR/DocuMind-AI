@@ -2,6 +2,9 @@ import os
 import re
 import hashlib
 import uuid
+import traceback
+import time
+import random
 from io import BytesIO
 from pathlib import Path
 from datetime import datetime, timezone
@@ -39,6 +42,8 @@ except Exception as exc:
     st.error(str(exc))
     st.info("Check MONGO_URI in your project .env file. Use the Database Access username/password (not your Atlas website login), and URL-encode special characters in the password.")
     st.stop()
+    print(f"DocuMind error: {exc}")
+traceback.print_exc()
 
 def get_secret(name: str):
     value = os.getenv(name)
@@ -56,6 +61,52 @@ if not api_key:
 
 gemini_client = genai.Client(api_key=api_key)
 gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+
+def generate_gemini_answer(prompt, max_attempts=3):
+    """Retry temporary Gemini availability errors."""
+
+    for attempt in range(max_attempts):
+        try:
+            response = gemini_client.models.generate_content(
+                model=gemini_model,
+                contents=prompt,
+            )
+            return response
+
+        except Exception as exc:
+            error_message = str(exc).upper()
+
+            status_code = (
+                getattr(exc, "code", None)
+                or getattr(exc, "status_code", None)
+            )
+
+            temporary_error = (
+                str(status_code) in {"408", "500", "502", "503", "504"}
+                or any(term in error_message for term in [
+                    "UNAVAILABLE",
+                    "SERVICE UNAVAILABLE",
+                    "INTERNAL SERVER ERROR",
+                    "GATEWAY TIMEOUT",
+                    "DEADLINE EXCEEDED",
+                ])
+            )
+
+            if not temporary_error or attempt == max_attempts - 1:
+                raise
+
+            wait_time = 2 ** (attempt + 1) + random.uniform(0, 1)
+
+            print(
+                f"Gemini temporarily unavailable. "
+                f"Retrying in {wait_time:.1f} seconds. "
+                f"Attempt {attempt + 1}/{max_attempts}"
+            )
+
+            time.sleep(wait_time)
+
+    raise RuntimeError("Gemini could not generate an answer.")
+
 
 # ---------------------------------------------------------
 # 2. SESSION STATE
@@ -337,11 +388,54 @@ with st.sidebar:
             selected_id = options[selected_label]
             if selected_id != st.session_state.conversation_id:
                 load_conversation(selected_id)
+    
     else:
         st.caption("Your saved conversations will appear here.")
 
+    # CHAT CONTROLS
+    st.divider()
+    st.markdown("#### CHAT CONTROLS")
+
+    if st.button("🧹 Clear Current Chat", use_container_width=True):
+        st.session_state["confirm_clear_chat"] = True
+
+    if st.session_state.get("confirm_clear_chat", False):
+        st.warning("Clear the current conversation?")
+        col1, col2 = st.columns(2)
+
+        if col1.button("Yes, clear", key="confirm_chat_clear"):
+            st.session_state.messages = []
+            persist_messages()
+            st.session_state["confirm_clear_chat"] = False
+            st.rerun()
+
+        if col2.button("Cancel", key="cancel_chat_clear"):
+            st.session_state["confirm_clear_chat"] = False
+            st.rerun()
+
+    if st.button("🗑️ Clear All History", use_container_width=True):
+        st.session_state["confirm_clear_history"] = True
+
+    if st.session_state.get("confirm_clear_history", False):
+        st.warning("Delete all saved chat and search history?")
+        col1, col2 = st.columns(2)
+
+        if col1.button("Yes, delete all", key="confirm_history_clear"):
+            chat_collection.delete_many({"user_id": user_id})
+            search_collection.delete_many({"user_id": user_id})
+
+            start_new_chat()
+
+            st.session_state["confirm_clear_history"] = False
+            st.rerun()
+
+        if col2.button("Cancel", key="cancel_history_clear"):
+            st.session_state["confirm_clear_history"] = False
+            st.rerun()
+
     st.divider()
     st.markdown("#### YOUR LIBRARY")
+
     names = get_user_document_names()
     if names:
         for name in names[:8]:
@@ -579,22 +673,30 @@ USER QUESTION:
 
 ANSWER:
 """
-                        response = gemini_client.models.generate_content(
-                            model=gemini_model,
-                            contents=prompt,
-                        )
+
+                        response = generate_gemini_answer(prompt)
                         answer = (response.text or "").strip()
                         assistant_response = answer or "The model did not return an answer."
 
                         citations = []
                         seen = set()
+
                         for meta in retrieved_metas:
-                            item = (meta.get("source", "Unknown"), meta.get("page", "Unknown"))
+                            item = (
+                                meta.get("source", "Unknown"),
+                                meta.get("page", "Unknown")
+                            )
+
                             if item not in seen:
                                 seen.add(item)
-                                citations.append(f"- **{item[0]}** — Page {item[1]}")
+                                citations.append(
+                                    f"- **{item[0]}** — Page {item[1]}"
+                                )
+
                         if citations:
-                            assistant_response += "\n\n### Sources\n" + "\n".join(citations)
+                            assistant_response += (
+                                "\n\n### Sources\n" + "\n".join(citations)
+                            )
 
                         with st.expander("View retrieved document passages"):
                             for idx, (doc, meta) in enumerate(zip(retrieved_docs, retrieved_metas), start=1):
